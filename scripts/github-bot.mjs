@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
- * GitHub Actions Comment-to-Reply & Click-to-WhatsApp Bot.
- * Runs 100% natively on GitHub Actions using built-in GITHUB_TOKEN (zero external dependencies, zero Facebook/Meta API).
+ * GitHub issue / pull-request comment responder and Click-to-WhatsApp CTA.
+ * This does NOT read Instagram/Facebook comments or send private DMs.
+ * Meta DM delivery requires a separately configured and approved Meta API integration.
  *
  * Local dry-run example:
  *   BOT_DRY_RUN=1 COMMENT_AUTHOR=janek COMMENT_BODY="Poprosze CENNIK" node scripts/github-bot.mjs
@@ -38,21 +39,34 @@ async function loadEventPayload() {
   };
 }
 
-function formatGitHubReply(result, brandName) {
+function formatGitHubReply(result, config) {
+  const ruleId = String(result.rule?.id || '');
+  let intro;
+  if (ruleId.includes('pt-br')) {
+    intro = 'Obrigado pelo comentário! Aqui estão os links oficiais para baixar o ServiceApp. Se preferir, fale connosco pelo WhatsApp:';
+  } else if (ruleId.includes('es-')) {
+    intro = '¡Gracias por tu comentario! Aquí tienes los enlaces oficiales para descargar ServiceApp. Si lo prefieres, contáctanos por WhatsApp:';
+  } else if (ruleId.includes('en-')) {
+    intro = 'Thanks for your comment! Here are the official ServiceApp download links. You can also contact us on WhatsApp:';
+  } else {
+    intro = 'Dziękujemy za komentarz! Poniżej znajdziesz oficjalne linki do pobrania ServiceApp. Możesz też skontaktować się z nami przez WhatsApp:';
+  }
+
   const lines = [
-    result.publicReply,
+    intro,
     '',
-    '---',
-    result.dmMessage,
+    '🤖 **Android (Google Play):** ' + config.appLinks.android,
+    '🍎 **iPhone (App Store):** ' + config.appLinks.ios,
+    '🌐 **Strona:** ' + config.appLinks.web,
   ];
 
   if (result.whatsappUrl) {
     lines.push('');
-    lines.push(`📲 **[Kliknij tutaj, aby napisać na WhatsApp (${brandName})](${result.whatsappUrl})**`);
+    lines.push('📲 **WhatsApp:** ' + result.whatsappUrl);
   }
 
   lines.push('');
-  lines.push(`<sub>🤖 Automatyczna odpowiedź bota (reguła: \`${result.rule.id}\`, słowo kluczowe: \`${result.keyword}\`)</sub>`);
+  lines.push('<sub>Automatyczna odpowiedź na komentarz GitHub. Wiadomość nie została wysłana jako prywatny DM.</sub>');
   return lines.join('\n');
 }
 
@@ -80,14 +94,12 @@ async function postGitHubComment(repo, issueNumber, body, token) {
 async function main() {
   const config = JSON.parse(await fs.readFile(RULES_PATH, 'utf8'));
 
-  // Optional override via GitHub Repository Secret/Variable WHATSAPP_PHONE
   if (process.env.WHATSAPP_PHONE) {
     config.whatsapp = { ...(config.whatsapp || {}), phone: process.env.WHATSAPP_PHONE };
   }
 
   const event = await loadEventPayload();
 
-  // Prevent infinite bot reply loops
   if (event.authorType === 'Bot' || event.author.endsWith('[bot]')) {
     console.log(`Skipping bot comment from ${event.author}.`);
     return;
@@ -113,18 +125,17 @@ async function main() {
     return;
   }
 
-  const replyBody = formatGitHubReply(result, config.brand?.name || 'WhatsApp');
+  const replyBody = formatGitHubReply(result, config);
   console.log(`Matched rule "${result.rule.name}" via keyword "${result.keyword}".`);
 
   const isDryRun = process.env.BOT_DRY_RUN === '1' || !process.env.GITHUB_TOKEN || !event.issueNumber;
   if (isDryRun) {
-    console.log('\n--- DRY RUN REPLY ---\n' + replyBody + '\n---------------------\n');
+    console.log('\n--- DRY RUN PUBLIC REPLY ---\n' + replyBody + '\n----------------------------\n');
   } else {
     const created = await postGitHubComment(event.repo, event.issueNumber, replyBody, process.env.GITHUB_TOKEN);
     console.log(`Posted GitHub comment: ${created.html_url}`);
   }
 
-  // Optional outbound webhook (Discord / Slack / n8n / Make) via GitHub Secret OUTBOUND_WEBHOOK_URL
   const webhookUrl = process.env.OUTBOUND_WEBHOOK_URL || (config.webhook?.enabled ? config.webhook.url : '');
   if (webhookUrl && !isDryRun) {
     const format = process.env.OUTBOUND_WEBHOOK_FORMAT || config.webhook?.format || 'generic';
@@ -134,6 +145,9 @@ async function main() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
+    if (!whRes.ok) {
+      throw new Error(`Outbound webhook failed with HTTP ${whRes.status}`);
+    }
     console.log(`Outbound webhook status: ${whRes.status}`);
   }
 }
